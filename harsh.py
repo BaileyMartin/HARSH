@@ -236,7 +236,9 @@ def plot_fit(x, y, x_err, y_err, trace, funct='linear', n_draws=2000, xlabel='x'
     '''
     x_grid = np.linspace(np.min(x), np.max(x), 300)
     posterior = trace.posterior
-    
+
+    t_scale = np.std(x)*1e-3
+
     plt.figure(figsize=(8, 6))
     plt.errorbar(x, y, xerr=x_err, yerr=y_err, fmt='o', alpha=0.5)
 
@@ -268,24 +270,24 @@ def plot_fit(x, y, x_err, y_err, trace, funct='linear', n_draws=2000, xlabel='x'
     elif funct == 'step':
         gamma_fit, _ = bestfit(trace)['gamma']
         s_fit, _ = bestfit(trace)['s']
-        y_med = step(x_grid, gamma_fit, s_fit)
+        y_med = step(x_grid, gamma_fit, s_fit, t=t_scale)
         gamma = posterior["gamma"].values.flatten()
         s = posterior["s"].values.flatten()
 
 
         for i in idx:
-            y_model = step(x_grid, gamma[i], s[i])
+            y_model = step(x_grid, gamma[i], s[i], t=t_scale)
             # y_model = step(x_grid, gamma[i], s[i])
 
             y_lines.append(y_model)
 
     elif funct == 'fixed_step':
         gamma_fit, _ = bestfit(trace)['gamma']
-        y_med = fixed_step(x_grid, gamma_fit, s=step_cut)
+        y_med = fixed_step(x_grid, gamma_fit, s=step_cut, t=t_scale)
         gamma = posterior["gamma"].values.flatten()
 
         for i in idx:
-            y_model = fixed_step(x_grid, gamma[i], s=step_cut)
+            y_model = fixed_step(x_grid, gamma[i], s=step_cut, t=t_scale)
             y_lines.append(y_model)
 
     elif funct == 'sigmoid':
