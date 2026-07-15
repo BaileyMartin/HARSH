@@ -72,7 +72,7 @@ def fit_model_smc(x, y, x_err, y_err, draws=4000, chains=4, funct='linear', step
     r_spearman, _ = spearmanr(x, y)
     gamma_sign = -np.sign(r_spearman)
 
-    t_scale = np.std(x)*1e-3
+    t_scale = np.std(x)*1e-4
     
 
     with pm.Model() as model:
@@ -85,8 +85,8 @@ def fit_model_smc(x, y, x_err, y_err, draws=4000, chains=4, funct='linear', step
         # x_true = pm.Deterministic("x_true", mu_x + sigma_x * x_true_offset)
         x_true = mu_x + sigma_x * x_true_offset
 
-        x_low   = np.percentile(x, 15)
-        x_high  = np.percentile(x, 85)
+        x_low   = np.percentile(x, 5)
+        x_high  = np.percentile(x, 95)
         x_scale = np.std(x)
 
         if funct == 'linear':
@@ -97,7 +97,7 @@ def fit_model_smc(x, y, x_err, y_err, draws=4000, chains=4, funct='linear', step
 
         elif funct == 'step':
             gamma = pm.Normal("gamma", mu=0,   sigma=0.5)
-            s     = pm.Uniform("s",    lower=x_low, upper=x_high)
+            s = pm.Uniform("s", lower=x_low, upper=x_high)   
             mu_model = step(x_true, gamma, s, t=t_scale)
 
         elif funct == 'fixed_step':
@@ -107,9 +107,9 @@ def fit_model_smc(x, y, x_err, y_err, draws=4000, chains=4, funct='linear', step
         elif funct == 'sigmoid':
             gamma_abs = pm.HalfNormal("gamma_abs", sigma=0.5)
             gamma = pm.Deterministic("gamma", gamma_sign * gamma_abs)
-            s     = pm.Uniform("s",    lower=x_low, upper=x_high)
-            t     = pm.TruncatedNormal("t", mu=0.3, sigma=0.2,
-                                       lower=0.01, upper=2 * x_scale)
+            # s = pm.TruncatedNormal("s", mu=float(np.median(x)), sigma=0.5 * x_scale, lower=x_low, upper=x_high)
+            s = pm.Uniform("s",    lower=x_low, upper=x_high)
+            t = pm.TruncatedNormal("t", mu=0.3 * x_scale, sigma=0.2 * x_scale, lower=0.01 * x_scale, upper=x_scale)
             mu_model = sigmoid(x_true, gamma, s, t)
 
         else:
@@ -201,13 +201,25 @@ def load_trace(filename, dir="traces"):
 # -------------------
 
 def bestfit(trace):
-    '''
-    Extract best-fit parameters from MCMC trace
-    '''
+    """
+    Extract best-fit parameters as median with asymmetric
+    16th/84th percentile uncertainties, matching ChainConsumer's
+    default summary statistic.
+    
+    Returns
+    -------
+    DataFrame with index ['median', 'err_lo', 'err_hi'] and
+    one column per parameter.
+    """
     fit_dict = {}
     for var in trace.posterior.data_vars:
-        fit_dict[var] = (trace.posterior[var].median(dim=["chain", "draw"]).values, trace.posterior[var].std(dim=["chain", "draw"]).values)
-    return pd.DataFrame(fit_dict)
+        samples = trace.posterior[var].values.flatten()
+        median  = float(np.median(samples))
+        err_lo  = float(median - np.percentile(samples, 16))
+        err_hi  = float(np.percentile(samples, 84) - median)
+        fit_dict[var] = (median, err_lo, err_hi)
+
+    return pd.DataFrame(fit_dict, index=['median', 'err_lo', 'err_hi'])
 
 def bayes_factors(logZ_vals):
     
@@ -237,7 +249,7 @@ def plot_fit(x, y, x_err, y_err, trace, funct='linear', n_draws=2000, xlabel='x'
     x_grid = np.linspace(np.min(x), np.max(x), 300)
     posterior = trace.posterior
 
-    t_scale = np.std(x)*1e-3
+    t_scale = np.std(x)*1e-4
 
     plt.figure(figsize=(8, 6))
     plt.errorbar(x, y, xerr=x_err, yerr=y_err, fmt='o', alpha=0.5)
