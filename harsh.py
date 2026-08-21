@@ -1,28 +1,45 @@
 import numpy as np
+import os
+import tempfile
+os.environ['PYTENSOR_FLAGS'] = f'compiledir={tempfile.mkdtemp(prefix="pytensor_")}'
 import pymc as pm
 import arviz as az
 import matplotlib.pyplot as plt
 import pandas as pd
 import json
-import os
 from scipy.stats import spearmanr
+import pytensor.tensor as pt
+
+# os.environ['PYTENSOR_FLAGS'] = 'compiledir=/tmp/pytensor_fresh'
 
 # ----------------
 # Functions to Fit
 # ----------------
 
 def sigmoid(x, gamma, s, t):
-    '''
-    Smooth sigmoid transition function
-    '''
-    return gamma * (1 + np.exp((x - s)/t))**(-1) - gamma/2
+    '''Numpy version — for plotting and corrections outside PyMC.'''
+    exponent = np.clip((x - s) / t, -500, 500)
+    return gamma * (1 + np.exp(exponent))**(-1) - gamma/2
+
+def sigmoid_pymc(x, gamma, s, t):
+    '''Sigmoid — works for both numpy and PyTensor.'''
+    try:
+        exponent = pm.math.clip((x - s) / t, -500, 500)
+        return gamma * (1 + pm.math.exp(exponent))**(-1) - gamma/2
+    except Exception:
+        exponent = np.clip((x - s) / t, -500, 500)
+        return gamma * (1 + np.exp(exponent))**(-1) - gamma/2
 
 
-def step(x, gamma, s, t): 
-    '''
-    Approximate sharp step function using tiny sigmoid width
-    '''
-    return gamma * (1 + np.exp((x - s)/(t)))**(-1) - gamma/2
+def step(x, gamma, s, t):
+    '''Numpy version — for plotting and corrections outside PyMC.'''
+    exponent = np.clip((x - s) / t, -500, 500)
+    return gamma * (1 + np.exp(exponent))**(-1) - gamma/2
+
+def step_pymc(x, gamma, s, t):
+    '''PyTensor version — for use inside PyMC model context only.'''
+    exponent = pm.math.clip((x - s) / t, -500, 500)
+    return gamma * (1 + pm.math.exp(exponent))**(-1) - gamma/2
 
 # def step(x, gamma, s):
 #     '''
@@ -30,11 +47,17 @@ def step(x, gamma, s, t):
 #     '''
 #     return gamma * (1 + np.exp((x - s)/1e-2))**(-1) - gamma/2
 
-def linear(x, m, b):
+def linear(x, m, x0):
     '''
     Linear function.
     '''
-    return m * x + b
+    return m * (x - x0)
+
+def linear_centred(x, m):
+    '''
+    Linear function.
+    '''
+    return m * x
 
 def fixed_step(x, gamma, t, s=None): 
     '''
@@ -48,6 +71,51 @@ def fixed_step(x, gamma, t, s=None):
 # -------------------
 # PyMC Implementation
 # -------------------
+def trim_chains(trace, log_Z_per_chain, n_trim=1):
+    """
+    Remove chains with the largest and smallest log Z values,
+    returning a trimmed trace and robust log Z estimate.
+
+    Parameters
+    ----------
+    trace           : InferenceData — full trace with all chains
+    log_Z_per_chain : array — log Z value per chain
+    n_trim          : int — number of chains to remove from each end (default 1)
+
+    Returns
+    -------
+    trimmed_trace   : InferenceData — trace with outlier chains removed
+    log_Z_trimmed   : float — mean log Z of remaining chains
+    log_Z_std       : float — std of remaining chains
+    kept_chains     : array — indices of retained chains
+    """
+    log_Z_arr   = np.array(log_Z_per_chain)
+    n_chains    = len(log_Z_arr)
+
+    # Sort by log Z and identify chains to remove
+    sorted_idx  = np.argsort(log_Z_arr)
+    remove_idx  = set(sorted_idx[:n_trim]) | set(sorted_idx[-n_trim:])
+    kept_chains = np.array([i for i in range(n_chains) if i not in remove_idx])
+
+    # print(f"All chain log Z values: {np.round(log_Z_arr, 3)}")
+    # print(f"Removed chains (indices): {sorted(remove_idx)}")
+    # print(f"  Lowest:  chain {sorted_idx[0]} (log Z = {log_Z_arr[sorted_idx[0]]:.3f})")
+    # print(f"  Highest: chain {sorted_idx[-1]} (log Z = {log_Z_arr[sorted_idx[-1]]:.3f})")
+    # print(f"Kept chains: {kept_chains}")
+
+    # Trim the posterior
+    trimmed_posterior = trace.posterior.isel(chain=kept_chains)
+    trimmed_trace     = az.InferenceData(posterior=trimmed_posterior)
+
+    log_Z_kept    = log_Z_arr[kept_chains]
+    log_Z_trimmed = float(np.mean(log_Z_kept))
+    log_Z_std     = float(np.std(log_Z_kept))
+
+    # print(f"\nlog Z (all chains):     {np.mean(log_Z_arr):.3f} ± {np.std(log_Z_arr):.3f}")
+    # print(f"log Z (trimmed chains): {log_Z_trimmed:.3f} ± {log_Z_std:.3f}")
+
+    return trimmed_trace, log_Z_trimmed, log_Z_std, kept_chains
+
 
 def extract_all_valid(obj):
     """Recursively extract all non-nan floats from any nested structure."""
@@ -63,84 +131,84 @@ def extract_all_valid(obj):
         return []
 
 
-def fit_model_smc(x, y, x_err, y_err, draws=4000, chains=4, funct='linear', step_cut=None, correlation_threshold=0.01):
-    
+def fit_model_smc(x, y, x_err, y_err, draws=4000, chains=4, funct='linear',
+                  step_cut=None, correlation_threshold=0.01):
+
     x = np.asarray(x, dtype=float)
     y = np.asarray(y, dtype=float)
+    y_scale = float(np.std(y))
+    y_mean  = float(np.mean(y))
 
-    # Compute Spearman r to determine expected direction of relation
+    # --- All other models use the full hierarchical structure ---
     r_spearman, _ = spearmanr(x, y)
-    gamma_sign = -np.sign(r_spearman)
+    t_scale = float(np.std(x)) * 1e-3
 
-    t_scale = np.std(x)*1e-4
-    
+    with pm.Model():
+        mu_x    = pm.Normal("mu_x",    mu=float(np.mean(x)), sigma=float(np.std(x)))
+        sigma_x = pm.HalfNormal("sigma_x", sigma=float(np.std(x)))
 
-    with pm.Model() as model:
-
-        mu_x    = pm.Normal("mu_x",    mu=np.mean(x), sigma=np.std(x))
-        sigma_x = pm.HalfNormal("sigma_x", sigma=np.std(x))
-
-        # Non-centred parameterisation
         x_true_offset = pm.Normal("x_true_offset", mu=0, sigma=1, shape=len(x))
-        # x_true = pm.Deterministic("x_true", mu_x + sigma_x * x_true_offset)
         x_true = mu_x + sigma_x * x_true_offset
+        # x_centred = x_true - mu_x
 
-        x_low   = np.percentile(x, 5)
-        x_high  = np.percentile(x, 95)
-        x_scale = np.std(x)
+        x_low   = float(np.percentile(x, 5))
+        x_high  = float(np.percentile(x, 95))
+        x_scale = float(np.std(x))
 
-        if funct == 'linear':
-            gamma_scale = 0.1 / x_scale
-            gamma = pm.Normal("gamma", mu=0, sigma=gamma_scale)
-            beta  = pm.Normal("beta",  mu=0, sigma=1)
-            mu_model = linear(x_true, gamma, beta)
+        if funct == 'null':
+            mu_model = 0.0
+
+        elif funct == 'linear':
+            gamma_scale = y_scale / x_scale
+            gamma    = pm.Normal("gamma", mu=0, sigma=gamma_scale)
+            x0       = pm.Normal("x0", mu=float(np.median(x)), sigma=x_scale)
+            # mu_model = linear_centred(x_centred, gamma)
+            mu_model = linear(x_true, gamma, x0)
 
         elif funct == 'step':
-            gamma = pm.Normal("gamma", mu=0,   sigma=0.5)
-            s = pm.Uniform("s", lower=x_low, upper=x_high)   
-            mu_model = step(x_true, gamma, s, t=t_scale)
+            gamma    = pm.Normal("gamma", mu=0, sigma=y_scale)
+            s        = pm.TruncatedNormal("s", mu=float(np.median(x)),
+                                           sigma=2*x_scale,
+                                           lower=x_low, upper=x_high)
+            mu_model = step_pymc(x_true, gamma, s, t=t_scale)
 
         elif funct == 'fixed_step':
-            gamma = pm.Normal("gamma", mu=0,   sigma=0.5)
-            mu_model = fixed_step(x_true, gamma, t=t_scale, s = step_cut)
+            gamma    = pm.Normal("gamma", mu=0, sigma=y_scale)
+            mu_model = fixed_step(x_true, gamma, t=t_scale, s=step_cut)
 
         elif funct == 'sigmoid':
-            gamma_abs = pm.HalfNormal("gamma_abs", sigma=0.5)
-            gamma = pm.Deterministic("gamma", gamma_sign * gamma_abs)
-            # s = pm.TruncatedNormal("s", mu=float(np.median(x)), sigma=0.5 * x_scale, lower=x_low, upper=x_high)
-            s = pm.Uniform("s",    lower=x_low, upper=x_high)
-            t = pm.TruncatedNormal("t", mu=0.3 * x_scale, sigma=0.2 * x_scale, lower=0.01 * x_scale, upper=x_scale)
-            mu_model = sigmoid(x_true, gamma, s, t)
+            gamma    = pm.Normal("gamma", mu=0, sigma=y_scale)
+            s        = pm.TruncatedNormal("s", mu=float(np.median(x)),
+                                           sigma=2*x_scale,
+                                           lower=x_low, upper=x_high)
+            t        = pm.TruncatedNormal("t", mu=x_scale, sigma=2*x_scale,
+                                           lower=t_scale)
+            mu_model = sigmoid_pymc(x_true, gamma, s, t)
 
         else:
-            raise ValueError("Invalid model type. Choose 'linear', 'step', or 'sigmoid'.")
+            raise ValueError("Invalid model type.")
 
-        sigma_int = pm.HalfNormal("sigma_int", sigma=np.std(y))
+        sigma_int = pm.HalfNormal("sigma_int", sigma=y_scale)
         sigma_tot = pm.math.sqrt(y_err**2 + sigma_int**2)
 
         pm.Normal("y_obs", mu=mu_model, sigma=sigma_tot, observed=y)
         pm.Normal("x_obs", mu=x_true,  sigma=x_err,     observed=x)
-        
+
         trace = pm.sample_smc(
-                draws=draws,
-                chains=chains,
-                kernel=pm.smc.kernels.MH,
-                correlation_threshold=correlation_threshold,
-                return_inferencedata=True,
-                compute_convergence_checks=False
-            )
+            draws=draws, chains=chains,
+            kernel=pm.smc.kernels.MH,
+            correlation_threshold=correlation_threshold,
+            return_inferencedata=True,
+            compute_convergence_checks=False
+        )
 
+    # --- log Z extraction ---
     log_Z_raw = trace.sample_stats["log_marginal_likelihood"].values
-    raw_obj = np.array(log_Z_raw, dtype=object)
-    # print(f"log_Z raw shape: {raw_obj.shape}")
+    raw_obj   = np.array(log_Z_raw, dtype=object)
 
-    # Detect structure: if elements are lists/objects, iterate over them directly
-    # If it's a clean numeric array, iterate over rows
     if raw_obj.ndim == 2 and not isinstance(raw_obj.flat[0], list):
-        # Clean 2D float array — shape (chains, stages)
         chains_iter = raw_obj
     elif raw_obj.ndim == 2 and isinstance(raw_obj.flat[0], list):
-        # Shape (1, chains) where each element is a list of stage values
         chains_iter = raw_obj.flatten()
     elif raw_obj.ndim == 1:
         chains_iter = raw_obj[np.newaxis, :]
@@ -150,15 +218,129 @@ def fit_model_smc(x, y, x_err, y_err, draws=4000, chains=4, funct='linear', step
     log_Z_per_chain = []
     for i, chain in enumerate(chains_iter):
         valid = extract_all_valid(chain)
-        # print(f"Chain {i} valid log Z values: {valid}")
         if len(valid) == 0:
             raise ValueError(f"Chain {i}: all log_Z values are NaN — SMC failed.")
         log_Z_per_chain.append(valid[-1])
 
     log_Z_per_chain = np.array(log_Z_per_chain)
 
-    log_Z = float(np.mean(log_Z_per_chain))
-    log_Z_err = float(np.std(log_Z_per_chain))
+    if chains >= 6:
+        trace, log_Z, log_Z_err, _ = trim_chains(trace, log_Z_per_chain, n_trim=1)
+    else:
+        log_Z     = float(np.mean(log_Z_per_chain))
+        log_Z_err = float(np.std(log_Z_per_chain))
+
+    return trace, log_Z, log_Z_err
+
+def fit_model_smc_multilinear(dataset, props, y_col, y_err_col,
+                               draws=4000, chains=8,
+                               correlation_threshold=0.01):
+    """
+    Fit a linear combination of multiple host properties to Hubble residuals.
+
+    Model: Delta_mu = sum_i gamma_i * (x_true_i - x0_i)
+
+    Parameters
+    ----------
+    dataset    : DataFrame — full combined sample
+    props      : list of str — property column names to combine
+    y_col      : str — Hubble residual column name
+    y_err_col  : str — Hubble residual uncertainty column name
+
+    Returns
+    -------
+    trace, log_Z, log_Z_err, good_data
+    """
+
+    if len(dataset) < 10:
+        raise ValueError(f"Too few objects ({len(dataset)}) after cuts for {props}")
+
+    y     = np.asarray(dataset[y_col],     dtype=float)
+    y_err = np.asarray(dataset[y_err_col], dtype=float)
+
+    # Prepare x arrays
+    x_list     = [np.asarray(dataset[p],         dtype=float) for p in props]
+    x_err_list = [np.asarray(dataset[p+'_err'],  dtype=float) for p in props]
+
+    n_objects    = len(y)
+    n_properties = len(props)
+    y_scale      = float(np.std(y))
+
+    with pm.Model():
+
+        mu_model = 0.0
+
+        for k, (prop, x, x_err) in enumerate(zip(props, x_list, x_err_list)):
+
+            x_mean  = float(np.mean(x))
+            x_std   = float(np.std(x))
+            x_low   = float(np.percentile(x, 5))
+            x_high  = float(np.percentile(x, 95))
+            x_scale = x_std
+
+            # Hierarchical x_true for this property
+            mu_x_k    = pm.Normal(f"mu_x_{prop}",
+                                   mu=x_mean, sigma=x_std)
+            sigma_x_k = pm.HalfNormal(f"sigma_x_{prop}",
+                                       sigma=x_std)
+            offset_k  = pm.Normal(f"x_true_offset_{prop}",
+                                   mu=0, sigma=1, shape=n_objects)
+            x_true_k  = mu_x_k + sigma_x_k * offset_k
+
+            # Slope for this property
+            gamma_scale_k = y_scale / x_scale
+            gamma_k = pm.Normal(f"gamma_{prop}", mu=0, sigma=gamma_scale_k)
+
+            # Fitted pivot point
+            x0_k = pm.Normal(f"x0_{prop}", mu=x_mean, sigma=x_scale)
+
+            # Add contribution
+            mu_model = mu_model + linear(x_true_k, gamma_k, x0_k)
+
+            # x_obs likelihood
+            pm.Normal(f"x_obs_{prop}", mu=x_true_k, sigma=x_err, observed=x)
+
+        sigma_int = pm.HalfNormal("sigma_int", sigma=y_scale)
+        sigma_tot = pm.math.sqrt(y_err**2 + sigma_int**2)
+        pm.Normal("y_obs", mu=mu_model, sigma=sigma_tot, observed=y)
+
+        trace = pm.sample_smc(
+            draws=draws, chains=chains,
+            kernel=pm.smc.kernels.MH,
+            correlation_threshold=correlation_threshold,
+            return_inferencedata=True,
+            compute_convergence_checks=False
+        )
+
+    # log Z extraction
+    log_Z_raw = trace.sample_stats["log_marginal_likelihood"].values
+    raw_obj   = np.array(log_Z_raw, dtype=object)
+
+    if raw_obj.ndim == 2 and not isinstance(raw_obj.flat[0], list):
+        chains_iter = raw_obj
+    elif raw_obj.ndim == 2 and isinstance(raw_obj.flat[0], list):
+        chains_iter = raw_obj.flatten()
+    elif raw_obj.ndim == 1:
+        chains_iter = raw_obj[np.newaxis, :]
+    else:
+        chains_iter = raw_obj
+
+    log_Z_per_chain = []
+    for i, chain in enumerate(chains_iter):
+        valid = extract_all_valid(chain)
+        if len(valid) == 0:
+            raise ValueError(f"Chain {i}: all log_Z values are NaN — SMC failed.")
+        log_Z_per_chain.append(valid[-1])
+
+    log_Z_per_chain = np.array(log_Z_per_chain)
+
+    if chains >= 6:
+        trace, log_Z, log_Z_err, _ = trim_chains(
+            trace, log_Z_per_chain, n_trim=1
+        )
+    else:
+        log_Z     = float(np.mean(log_Z_per_chain))
+        log_Z_err = float(np.std(log_Z_per_chain))
 
     return trace, log_Z, log_Z_err
 
@@ -249,7 +431,7 @@ def plot_fit(x, y, x_err, y_err, trace, funct='linear', n_draws=2000, xlabel='x'
     x_grid = np.linspace(np.min(x), np.max(x), 300)
     posterior = trace.posterior
 
-    t_scale = np.std(x)*1e-4
+    t_scale = np.std(x)*1e-3
 
     plt.figure(figsize=(8, 6))
     plt.errorbar(x, y, xerr=x_err, yerr=y_err, fmt='o', alpha=0.5)
@@ -265,23 +447,22 @@ def plot_fit(x, y, x_err, y_err, trace, funct='linear', n_draws=2000, xlabel='x'
     y_lines = []
 
     if funct == 'linear':
-        gamma_fit, _ = bestfit(trace)['gamma']
-        beta_fit, _ = bestfit(trace)['beta']
-        y_med = linear(x_grid, gamma_fit, beta_fit)
+        gamma_fit, _, _ = bestfit(trace)['gamma']
+        x0_fit, _, _ = bestfit(trace)['x0']
+        y_med = linear(x_grid, gamma_fit, x0_fit)
         gamma = posterior["gamma"].values.flatten()
-        beta = posterior["beta"].values.flatten()
+        x0 = posterior["x0"].values.flatten()
 
         for i in idx:
-            y_model = (gamma[i] * x_grid + beta[i])
-
+            y_model = linear(x_grid, gamma[i], x0[i])
             y_lines.append(y_model)
         
         
         
     
     elif funct == 'step':
-        gamma_fit, _ = bestfit(trace)['gamma']
-        s_fit, _ = bestfit(trace)['s']
+        gamma_fit, _, _ = bestfit(trace)['gamma']
+        s_fit, _, _ = bestfit(trace)['s']
         y_med = step(x_grid, gamma_fit, s_fit, t=t_scale)
         gamma = posterior["gamma"].values.flatten()
         s = posterior["s"].values.flatten()
@@ -294,7 +475,7 @@ def plot_fit(x, y, x_err, y_err, trace, funct='linear', n_draws=2000, xlabel='x'
             y_lines.append(y_model)
 
     elif funct == 'fixed_step':
-        gamma_fit, _ = bestfit(trace)['gamma']
+        gamma_fit, _, _ = bestfit(trace)['gamma']
         y_med = fixed_step(x_grid, gamma_fit, s=step_cut, t=t_scale)
         gamma = posterior["gamma"].values.flatten()
 
@@ -303,9 +484,9 @@ def plot_fit(x, y, x_err, y_err, trace, funct='linear', n_draws=2000, xlabel='x'
             y_lines.append(y_model)
 
     elif funct == 'sigmoid':
-        gamma_fit, _ = bestfit(trace)['gamma']
-        s_fit, _ = bestfit(trace)['s']
-        t_fit, _ = bestfit(trace)['t']
+        gamma_fit, _, _ = bestfit(trace)['gamma']
+        s_fit, _, _ = bestfit(trace)['s']
+        t_fit, _, _ = bestfit(trace)['t']
         y_med = sigmoid(x_grid, gamma_fit, s_fit, t_fit)
         gamma = posterior["gamma"].values.flatten()
         s = posterior["s"].values.flatten()
@@ -333,64 +514,3 @@ def plot_fit(x, y, x_err, y_err, trace, funct='linear', n_draws=2000, xlabel='x'
     plt.legend()
     plt.tight_layout()
     plt.show()
-
-def compute_loo(trace):
-    """
-    Compute exact LOO (leave-one-out cross-validation).
-    """
-
-    loo = az.loo(trace, pointwise=False)
-
-    return loo.elpd_loo, loo.p_loo, loo
-
-def compare_models_smc(results):
-    """
-    Compare models fitted with fit_model_smc.
-
-    Parameters
-    ----------
-    results : dict[str, (trace, log_Z)]
-        e.g. {"linear": (trace_lin, logZ_lin), "sigmoid": (trace_sig, logZ_sig)}
-
-    Returns
-    -------
-    evidence_df : DataFrame  — models ranked by log Z
-    bf_matrix   : DataFrame  — pairwise log10 Bayes factors
-    best_model  : str
-    """
-    log_Z_values = {name: logZ for name, (_, logZ) in results.items()}
-
-    # ── Evidence table ───────────────────────────────────────────────────────
-    evidence_df = (
-        pd.DataFrame([{"model": k, "log_Z": v} for k, v in log_Z_values.items()])
-        .sort_values("log_Z", ascending=False)
-        .reset_index(drop=True)
-    )
-    evidence_df.insert(0, "rank", evidence_df.index + 1)
-
-    # ── Pairwise log10 Bayes factors ─────────────────────────────────────────
-    names = list(log_Z_values)
-    bf_matrix = pd.DataFrame(index=names, columns=names, dtype=float)
-
-    for m1 in names:
-        for m2 in names:
-            log10_BF = (log_Z_values[m1] - log_Z_values[m2]) / np.log(10)
-            bf_matrix.loc[m1, m2] = round(log10_BF, 3)
-
-    best_model = max(log_Z_values, key=log_Z_values.get)
-
-    # ── Print ────────────────────────────────────────────────────────────────
-    print("=" * 55)
-    print("  MODEL EVIDENCE SUMMARY  (SMC log Z)")
-    print("=" * 55)
-    print(evidence_df.to_string(index=False))
-    print()
-    print("Pairwise log₁₀ BF  [row vs col = log₁₀(Z_row / Z_col)]")
-    print(bf_matrix.to_string())
-    print()
-    print(f"  Best model : {best_model}")
-    print(f"  log Z      : {log_Z_values[best_model]:.2f}")
-    print("=" * 55)
-
-    return evidence_df, bf_matrix, best_model
-
